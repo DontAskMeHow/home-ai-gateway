@@ -213,6 +213,14 @@ def main() -> int:
                              and any("ConnectError" in s for s in statuses)
                              and any("ReadTimeout" in s for s in statuses),
                              "; ".join(statuses)))
+
+        m_text = client.get(f"{GW_BASE}/metrics").text
+        results.append(check("T8 метрики генерации и active_requests присутствуют",
+                             'gateway_model_generation_requests_total{model="mock"} 2' in m_text
+                             and 'gateway_model_generation_tokens_total{model="mock"} 4' in m_text
+                             and 'gateway_model_generation_seconds_total{model="mock"}' in m_text
+                             and 'gateway_model_active_requests{model="mock"} 0' in m_text,
+                             "generation_* + active_requests"))
     finally:
         gw.terminate()
         gw.wait(timeout=10)

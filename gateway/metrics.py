@@ -9,7 +9,8 @@ LATENCY_BUCKETS = (0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300)
 
 def render(conn, health: dict, samples: list[float],
            week: dict | None = None,
-           retries: dict[str, int] | None = None) -> str:
+           retries: dict[str, int] | None = None,
+           active: dict[str, int] | None = None) -> str:
     lines: list[str] = []
     totals = store.totals(conn)
     lines.append("# HELP gateway_requests_total Requests through the gateway")
@@ -65,6 +66,26 @@ def render(conn, health: dict, samples: list[float],
         for bucket, value in (("prompt", prompt), ("cached", cached),
                               ("completion", completion), ("reasoning", reasoning)):
             lines.append(f'gateway_model_bucket_tokens_total{{model="{model}",bucket="{bucket}"}} {value}')
+
+    gen_rows = store.by_model_generation(conn)
+    lines.append("# HELP gateway_model_generation_requests_total Completed generation requests by model (excluding probes)")
+    lines.append("# TYPE gateway_model_generation_requests_total counter")
+    for model, reqs, _out_tokens, _gen_sec in gen_rows:
+        lines.append(f'gateway_model_generation_requests_total{{model="{model}"}} {reqs}')
+    lines.append("# HELP gateway_model_generation_tokens_total Generated output tokens (completion+reasoning) by model (excluding probes)")
+    lines.append("# TYPE gateway_model_generation_tokens_total counter")
+    for model, _reqs, out_tokens, _gen_sec in gen_rows:
+        lines.append(f'gateway_model_generation_tokens_total{{model="{model}"}} {out_tokens}')
+    lines.append("# HELP gateway_model_generation_seconds_total Active generation wall time in seconds by model (excluding probes)")
+    lines.append("# TYPE gateway_model_generation_seconds_total counter")
+    for model, _reqs, _out_tokens, gen_sec in gen_rows:
+        lines.append(f'gateway_model_generation_seconds_total{{model="{model}"}} {gen_sec:.3f}')
+
+    if active is not None:
+        lines.append("# HELP gateway_model_active_requests In-flight requests currently generating by model")
+        lines.append("# TYPE gateway_model_active_requests gauge")
+        for name, count in sorted(active.items()):
+            lines.append(f'gateway_model_active_requests{{model="{name}"}} {count}')
 
     lines.append("# HELP gateway_model_duration_seconds Request duration quantiles by model, 24h fixed window")
     lines.append("# TYPE gateway_model_duration_seconds gauge")

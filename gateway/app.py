@@ -241,6 +241,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     # ретраи терпеливого режима отключаются — модель реально недоступна
     probe_fails: dict[str, int] = {name: 0 for name in cfg["upstreams"]}
     retry_counts: dict[str, int] = {name: 0 for name in cfg["upstreams"]}
+    active_counts: dict[str, int] = {name: 0 for name in cfg["upstreams"]}
     samples: deque[float] = deque(maxlen=2000)
 
     @asynccontextmanager
@@ -376,7 +377,7 @@ def create_app(config_path: str | None = None) -> FastAPI:
     @app.get("/metrics")
     async def metrics():
         text = metrics_mod.render(conn, health, list(samples), week=_gpt_week(),
-                                  retries=retry_counts)
+                                  retries=retry_counts, active=active_counts)
         return StreamingResponse(iter([text]),
                                  media_type="text/plain; version=0.0.4")
 
@@ -418,10 +419,12 @@ def create_app(config_path: str | None = None) -> FastAPI:
         started = time.perf_counter()
 
         for name in chain:
+            active_counts[name] = active_counts.get(name, 0) + 1
             try:
                 resp = await call_upstream(client, name, payload, stream,
                                            patient=patient)
             except RuntimeError as exc:
+                active_counts[name] = max(0, active_counts.get(name, 1) - 1)
                 finish(key_name, name, 0, 0, 0, 0, started, f"error:{exc}"[:80],
                        prompt_text)
                 if name is chain[-1]:
@@ -464,10 +467,13 @@ def create_app(config_path: str | None = None) -> FastAPI:
                                reasoning, started, "error:client_aborted",
                                prompt_text)
                         raise
+                    finally:
+                        active_counts[upstream] = max(0, active_counts.get(upstream, 1) - 1)
 
                 return StreamingResponse(relay(), media_type="text/event-stream",
                                          headers=headers)
 
+            active_counts[name] = max(0, active_counts.get(name, 1) - 1)
             data = resp.json()
             usage_obj = data.get("usage") or {}
             answer = _answer_text(data)
@@ -521,10 +527,12 @@ def create_app(config_path: str | None = None) -> FastAPI:
         started = time.perf_counter()
 
         for name in chain:
+            active_counts[name] = active_counts.get(name, 0) + 1
             try:
                 resp = await call_upstream(client, name, payload, stream,
                                            path="/responses", patient=patient)
             except RuntimeError as exc:
+                active_counts[name] = max(0, active_counts.get(name, 1) - 1)
                 finish(key_name, name, 0, 0, 0, 0, started, f"error:{exc}"[:80],
                        prompt_text)
                 if name is chain[-1]:
@@ -568,10 +576,13 @@ def create_app(config_path: str | None = None) -> FastAPI:
                                reasoning, started, "error:client_aborted",
                                prompt_text)
                         raise
+                    finally:
+                        active_counts[upstream] = max(0, active_counts.get(upstream, 1) - 1)
 
                 return StreamingResponse(relay(), media_type="text/event-stream",
                                          headers=headers)
 
+            active_counts[name] = max(0, active_counts.get(name, 1) - 1)
             data = resp.json()
             usage_obj = data.get("usage") or {}
             answer = _responses_answer_text(data)

@@ -217,6 +217,20 @@ def by_model_buckets(conn: sqlite3.Connection) -> list[tuple]:
     ).fetchall()
 
 
+def by_model_generation(conn: sqlite3.Connection) -> list[tuple]:
+    """Генерация по моделям (без проб и пустых/ошибочных вызовов): запросы, выходные токены и секунды."""
+    return conn.execute(
+        "SELECT model, COUNT(*),"
+        " COALESCE(SUM(CASE WHEN completion >= reasoning THEN completion"
+        "                   ELSE completion + reasoning END), 0),"
+        " COALESCE(SUM(latency_ms) / 1000.0, 0.0)"
+        " FROM events"
+        " WHERE status = 'ok' AND key != 'probes'"
+        "   AND (completion > 0 OR reasoning > 0) AND latency_ms > 0"
+        " GROUP BY model ORDER BY model",
+    ).fetchall()
+
+
 def duration_quantiles(conn: sqlite3.Connection, group: str = "model",
                        window_hours: int = 24) -> list[tuple]:
     """p50/p99 длительности запросов (сек) за окно, группировка model|key."""

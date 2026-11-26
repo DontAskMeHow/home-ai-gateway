@@ -176,6 +176,10 @@ def main() -> int:
               "gateway_model_tokens_total", "gateway_key_requests_total",
               "gateway_key_tokens_total", "gateway_key_cost_usd",
               "gateway_key_model_tokens_total", "gateway_model_bucket_tokens_total",
+              "gateway_model_generation_requests_total",
+              "gateway_model_generation_tokens_total",
+              "gateway_model_generation_seconds_total",
+              "gateway_model_active_requests",
               "gateway_model_duration_seconds", "gateway_key_duration_seconds",
               "gateway_gpt_week_tokens", "gateway_gpt_week_limit_tokens",
               "gateway_upstream_up", "gateway_request_duration_seconds_bucket")
