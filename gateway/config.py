@@ -58,6 +58,7 @@ def load(path: str | os.PathLike[str] | None = None) -> dict:
     cfg["listen"].setdefault("host", "0.0.0.0")
     cfg["listen"].setdefault("port", 8090)
     cfg.setdefault("upstreams", {})
+    cfg.setdefault("ingest_prices", {})
     cfg.setdefault("keys", {})
     cfg.setdefault("retention_days", 90)
 
@@ -78,12 +79,21 @@ def load(path: str | os.PathLike[str] | None = None) -> dict:
             table.setdefault("cached_input", table["input"] / 4)
             table.setdefault("output", 1.5)
 
+    for _name, entry in cfg["ingest_prices"].items():
+        entry.setdefault("price", {})
+        entry.setdefault("api_price", entry["price"])
+        for table in (entry["price"], entry["api_price"]):
+            table.setdefault("input", 0.0)
+            table.setdefault("cached_input", 0.0)
+            table.setdefault("output", 0.0)
+
     for name, key in cfg["keys"].items():
         key.setdefault("models", list(cfg["upstreams"]))
         key.setdefault("rpm", 60)
         key.setdefault("tpm", 200_000)
         key.setdefault("daily_budget_usd", 10.0)
         key.setdefault("patient", False)
+        key.setdefault("ingest", False)
 
     cfg["_path"] = str(cfg_path)
 
@@ -113,3 +123,17 @@ def resolve_upstream(cfg: dict, requested: str | None) -> str | None:
     if len(names) == 1:
         return names[0]
     return None
+
+
+ZERO_PRICE = {"input": 0.0, "cached_input": 0.0, "output": 0.0}
+
+
+def model_prices(cfg: dict, model: str) -> tuple[dict, dict]:
+    """Таблицы (price, api_price) для модели из upstreams или ingest_prices."""
+    if model in cfg["upstreams"]:
+        up = cfg["upstreams"][model]
+        return up["price"], up["api_price"]
+    entry = cfg["ingest_prices"].get(model)
+    if entry:
+        return entry["price"], entry["api_price"]
+    return dict(ZERO_PRICE), dict(ZERO_PRICE)

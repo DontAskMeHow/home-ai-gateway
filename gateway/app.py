@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -242,7 +243,19 @@ def create_app(config_path: str | None = None) -> FastAPI:
     probe_fails: dict[str, int] = {name: 0 for name in cfg["upstreams"]}
     retry_counts: dict[str, int] = {name: 0 for name in cfg["upstreams"]}
     active_counts: dict[str, int] = {name: 0 for name in cfg["upstreams"]}
+    external_active: dict[str, tuple[float, dict[str, int]]] = {}
     samples: deque[float] = deque(maxlen=2000)
+
+    def _merged_active() -> dict[str, int]:
+        merged = dict(active_counts)
+        now_mono = time.monotonic()
+        expired = [k for k, (exp, _cnts) in external_active.items() if now_mono > exp]
+        for k in expired:
+            external_active.pop(k, None)
+        for _exp, cnts in external_active.values():
+            for m_name, cnt in cnts.items():
+                merged[m_name] = merged.get(m_name, 0) + cnt
+        return merged
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -377,9 +390,116 @@ def create_app(config_path: str | None = None) -> FastAPI:
     @app.get("/metrics")
     async def metrics():
         text = metrics_mod.render(conn, health, list(samples), week=_gpt_week(),
-                                  retries=retry_counts, active=active_counts)
+                                  retries=retry_counts, active=_merged_active())
         return StreamingResponse(iter([text]),
                                  media_type="text/plain; version=0.0.4")
+
+    _model_re = re.compile(r"^[a-zA-Z0-9._:/-]{1,120}$")
+
+    def _norm_ts(raw_ts: object) -> str | None:
+        if not raw_ts:
+            return None
+        if isinstance(raw_ts, str):
+            try:
+                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                return None
+        return None
+
+    @app.post("/v1/ingest")
+    async def ingest(request: Request):
+        key_name = _auth_key(request, cfg)
+        if key_name is None:
+            return JSONResponse({"error": {"message": "неизвестный или отсутствующий ключ",
+                                           "type": "AuthenticationError"}},
+                                status_code=401)
+        key_conf = _key_conf(cfg, key_name)
+        if cfg["keys"] and not key_conf.get("ingest", False):
+            return JSONResponse({"error": {"message": f"ключу {key_name} не разрешён ingest",
+                                           "type": "ForbiddenError"}},
+                                status_code=403)
+        payload = await _body_json(request)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": {"message": "ожидается JSON-объект",
+                                           "type": "BadRequestError"}}, status_code=400)
+
+        if "active" in payload:
+            active_raw = payload.get("active")
+            if not isinstance(active_raw, dict):
+                return JSONResponse({"error": {"message": "`active` должен быть объектом",
+                                               "type": "BadRequestError"}}, status_code=400)
+            try:
+                ttl_s = min(max(float(payload.get("active_ttl_s", 45)), 5.0), 300.0)
+            except (TypeError, ValueError):
+                ttl_s = 45.0
+            clean_counts: dict[str, int] = {}
+            for m_name, val in active_raw.items():
+                if not isinstance(m_name, str) or not _model_re.match(m_name):
+                    continue
+                try:
+                    ival = int(val)
+                except (TypeError, ValueError):
+                    continue
+                if ival > 0:
+                    clean_counts[m_name] = ival
+            external_active[key_name] = (time.monotonic() + ttl_s, clean_counts)
+
+        events = payload.get("events") or []
+        if not isinstance(events, list):
+            return JSONResponse({"error": {"message": "`events` должен быть списком",
+                                           "type": "BadRequestError"}}, status_code=400)
+
+        now_utc = datetime.now(timezone.utc)
+        inserted_cnt = 0
+        dup_cnt = 0
+        for idx, ev in enumerate(events):
+            if not isinstance(ev, dict):
+                return JSONResponse({"error": {"message": f"events[{idx}] не объект",
+                                               "type": "BadRequestError"}}, status_code=400)
+            model = ev.get("model")
+            if not isinstance(model, str) or not _model_re.match(model):
+                return JSONResponse({"error": {"message": f"events[{idx}]: некорректный `model`",
+                                               "type": "BadRequestError"}}, status_code=400)
+            try:
+                prompt = max(0, int(ev.get("prompt", 0)))
+                cached = max(0, int(ev.get("cached", 0)))
+                completion = max(0, int(ev.get("completion", 0)))
+                reasoning = max(0, int(ev.get("reasoning", 0)))
+                latency_ms = max(0.0, float(ev.get("latency_ms", 0.0)))
+            except (TypeError, ValueError):
+                return JSONResponse({"error": {"message": f"events[{idx}]: некорректные числовые поля",
+                                               "type": "BadRequestError"}}, status_code=400)
+            cached = min(cached, prompt)
+            reasoning = min(reasoning, completion)
+            status_val = str(ev.get("status") or "ok")[:80]
+            event_id_raw = ev.get("event_id")
+            event_id = str(event_id_raw)[:160] if event_id_raw is not None else None
+            ts_str = _norm_ts(ev.get("ts"))
+            price_tbl, api_price_tbl = cfg_mod.model_prices(cfg, model)
+            cost_tco = store.compute_cost(price_tbl, prompt, cached, completion)
+            cost_api = store.compute_cost(api_price_tbl, prompt, cached, completion)
+            _row, inserted = store.record_ingest(
+                conn, jsonl_path, event_id=event_id, key=key_name, model=model,
+                prompt=prompt, cached=cached, completion=completion,
+                reasoning=reasoning, latency_ms=latency_ms, status=status_val,
+                cost_tco=cost_tco, cost_api=cost_api, ts=ts_str,
+            )
+            if inserted:
+                inserted_cnt += 1
+                if latency_ms > 0:
+                    if ts_str is None:
+                        samples.append(latency_ms / 1000.0)
+                    else:
+                        ev_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        if (now_utc - ev_dt).total_seconds() <= 600:
+                            samples.append(latency_ms / 1000.0)
+            else:
+                dup_cnt += 1
+
+        return {"inserted": inserted_cnt, "duplicates": dup_cnt, "total": len(events)}
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):

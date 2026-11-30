@@ -115,3 +115,17 @@ keys:
     rpm: 20
     tpm: 100000
     daily_budget_usd: 3
+  telemetry-collector:
+    token: sk-gateway-telemetry
+    models: []
+    ingest: true
+    rpm: 600
+    tpm: 10000000
+    daily_budget_usd: 1000
+
+# Опциональные таблицы цен для моделей, приходящих только через POST /v1/ingest
+# (без собственного upstream в шлюзе).
+ingest_prices:
+  external-ide-model:
+    price: {input: 0, cached_input: 0, output: 0}
+    api_price: {input: 2.0, cached_input: 0.2, output: 10.0}

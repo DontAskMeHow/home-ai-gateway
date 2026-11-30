@@ -49,6 +49,14 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "event_id" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN event_id TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events(event_id)"
+        " WHERE event_id IS NOT NULL"
+    )
+    conn.commit()
     return conn
 
 
@@ -94,6 +102,39 @@ def record(conn: sqlite3.Connection, jsonl_path: str | None, *, key: str, model:
         with Path(jsonl_path).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return row
+
+
+def record_ingest(conn: sqlite3.Connection, jsonl_path: str | None, *,
+                  event_id: str | None, key: str, model: str,
+                  prompt: int, cached: int, completion: int, reasoning: int,
+                  latency_ms: float, status: str, cost_tco: float,
+                  cost_api: float, ts: str | None = None) -> tuple[dict, bool]:
+    """Идемпотентная запись внешнего события по `event_id` (дедупликация INSERT OR IGNORE)."""
+    ts = ts or now_iso()
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO events (ts, key, model, prompt, cached, completion,"
+        " reasoning, latency_ms, status, cost_tco, cost_api, event_id)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (ts, key, model, prompt, cached, completion, reasoning, latency_ms,
+         status, cost_tco, cost_api, event_id),
+    )
+    row = {
+        "ts": ts, "key": key, "model": model,
+        "tokens": {"prompt": prompt, "cached": cached, "completion": completion,
+                   "reasoning": reasoning},
+        "latency_ms": round(latency_ms, 1), "status": status,
+        "cost": {"tco": round(cost_tco, 6), "api": round(cost_api, 6)},
+    }
+    if event_id:
+        row["event_id"] = event_id
+    if cur.rowcount == 0:
+        return row, False
+    conn.commit()
+    if jsonl_path:
+        Path(jsonl_path).parent.mkdir(parents=True, exist_ok=True)
+        with Path(jsonl_path).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row, True
 
 
 def window(conn: sqlite3.Connection, key: str, seconds: int) -> tuple[int, int]:
